@@ -1,0 +1,14 @@
+{
+  "title": "Round Screen Arcade",
+  "games": [
+    "Birds and Saws",
+    "Pinballvania",
+    "Pixel Flight"
+  ],
+  "target": "ESP32-S3 360x360 round display (ST77916, CST816, QMI8658, 32MB flash / 8MB PSRAM)",
+  "flashOffset": "0x10000",
+  "appBytes": 693680,
+  "sha256": "d9fde17d5437d0ed7ce13ed327b470f23c5ab150583336bc6bc55a553d428f28",
+  "sha1": "865E847C0D0995EC5F53B8F17F3687FC6253BEB7",
+  "notes": "Address-free app image; flash at 0x10000 only (never 0x0). Boots into the game selection menu; double-click the power key in a game returns to the menu; long-press the power key for 3 seconds on any screen to open the power-off confirmation dialog."
+}
