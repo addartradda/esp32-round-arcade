@@ -359,6 +359,15 @@ static void handleCmd(char *line) {
   if (!strcmp(line, "#PINGAME,0")) { pinballGameExit(); Serial.println("PINGAME_EXIT_REQ"); return; }
   if (!strcmp(line, "#PINGAME,TAP")) { pinballGameDebugTap(); return; }
   if (!strcmp(line, "#PINGAME,RESET")) { pinballGameResetProgress(); return; }
+  if (!strcmp(line, "#PINGAME,WIPE")) { pinballGameWipeProgress(); return; }
+  if (!strcmp(line, "#PINGAME,NVS?")) { pinballGameDebugNvsRead(); return; }
+  if (!strncmp(line, "#PINGAME,SAVE,", 14)) {
+    int lv = 1, ngp = 0;
+    float gt = 0.0f;
+    if (sscanf(line, "#PINGAME,SAVE,%d,%d,%f", &lv, &ngp, &gt) == 3) pinballGameDebugNvsSave(lv, ngp, gt);
+    else Serial.println("PINGAME_NVS_SAVE bad args");
+    return;
+  }
   if (!strncmp(line, "#PINGAME,LEVEL,", 15)) { pinballGameDebugLevel(atoi(line + 15)); return; }
   {
     int gx, gy, gd;

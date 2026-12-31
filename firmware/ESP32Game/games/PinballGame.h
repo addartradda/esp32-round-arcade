@@ -30,6 +30,9 @@ void pinballGameDebugRot(const char *arg);
 void pinballGameDebugDrop(int on);
 void pinballGameDebugLevel(int lv);
 void pinballGameResetProgress();
+void pinballGameWipeProgress();
+void pinballGameDebugNvsRead();
+void pinballGameDebugNvsSave(int lv, int ngp, float gt);
 
 // ---------------------------------------------------------------------------
 // Constants / helpers
@@ -142,6 +145,7 @@ static float pinLevelFinishedT = 0.0f, pinLevelT = 0.0f;
 static float pinLevelRadius = 1024.0f;
 static int pinStartCircle = 0, pinGoalCircle = 0, pinCurrentCircle = 0, pinObjectiveCircle = -1;
 static float pinGameTime = 0.0f, pinGameSaved = 0.0f;
+static bool pinDebugNoSave = false;     // debug RESET sandbox: suppress NVS writes for this session
 static float pinPlayerT = 0.0f, pinPlayerFlash = 0.0f;
 static uint8_t pinTitleText[8][54];
 
@@ -865,7 +869,7 @@ static int pinClosestObjective();
 static void pinCirclesUpdate();
 static void pinCirclesDraw();
 static void pinGameLoad();
-static void pinGameSave();
+static bool pinGameSave();
 static void pinUiUpdate();
 static void pinTimeToText(float time, char *buf, int bufSize);
 static void pinUiDraw();
@@ -1561,15 +1565,25 @@ static void pinGameLoad() {
   pinCurrentLevel = pinMaxI(1, pinMinI(pinCurrentLevel, PIN_LEVEL_MAX));
   if (pinNewGamePlus < 0) pinNewGamePlus = 0;
   if (pinGameTime < 0.0f) pinGameTime = 0.0f;
+  Serial.printf("[pin] nvs load lvl=%d ngp=%d gt=%.1f\n", pinCurrentLevel, pinNewGamePlus, pinGameTime);
 }
-static void pinGameSave() {
+static bool pinGameSave() {
+  if (pinDebugNoSave) {
+    pinGameSaved = 2.0f;
+    Serial.printf("[pin] nvs save suppressed (debug reset sandbox) lvl=%d ngp=%d gt=%.1f\n",
+                  pinCurrentLevel, pinNewGamePlus, pinGameTime);
+    return true;
+  }
   Preferences pr;
   pr.begin("roundgames", false);
-  pr.putFloat("pin_gt", pinGameTime);
-  pr.putInt("pin_lvl", pinCurrentLevel);
-  pr.putInt("pin_ngp", pinNewGamePlus);
+  const size_t w1 = pr.putFloat("pin_gt", pinGameTime);
+  const size_t w2 = pr.putInt("pin_lvl", pinCurrentLevel);
+  const size_t w3 = pr.putInt("pin_ngp", pinNewGamePlus);
   pr.end();
+  const bool ok = (w1 > 0 && w2 > 0 && w3 > 0);
   pinGameSaved = 2.0f;
+  Serial.printf("[pin] nvs save lvl=%d ngp=%d gt=%.1f ok=%d\n", pinCurrentLevel, pinNewGamePlus, pinGameTime, (int)ok);
+  return ok;
 }
 static void pinTimeToText(float time, char *buf, int bufSize) {
   const int hours = (int)pinFloorF(time / 3600.0f);
@@ -1620,6 +1634,9 @@ static float pinHudGravityRotRad();
 // 体感左右倾或游戏画面旋转时始终保持在玩家视角的最顶/最底部。
 static float pinHudRotCos = 1.0f, pinHudRotSin = 0.0f;
 static float pinHudLastRotDeg = 0.0f, pinHudLastArcDeg = 0.0f;
+// Boss bar debug metrics: box (x0,y0,x1,y1), current fill width, inner max width.
+static int pinHudBossX0 = 0, pinHudBossY0 = 0, pinHudBossX1 = 0, pinHudBossY1 = 0;
+static int pinHudBossFill = -1, pinHudBossInnerW = 0;
 
 static inline void pinHudSetRot(float ang) {
   pinHudRotCos = cosf(ang);
@@ -1700,43 +1717,35 @@ static void pinHudTopArc(const char *left, const char *mid, const char *right, i
   outHalfRad = atan2f(outerX, yOff);
 }
 
-// 底部圆弧 Boss 血条：与顶部字符弧同半径 PIN_HUD_ARC_R、同半张角 halfRad（弧长相同），中心对称；
-// 由左到右填充（颜色 8 红 / 空槽 0 黑 / 外框端帽 7 白），整体按重力角旋转以保持在屏幕最底部。
-static void pinHudBossArc(float halfRad) {
-  if (pinMaxBossHealth <= 0 || halfRad <= 0.02f) return;
-  const float R = PIN_HUD_ARC_R;
+// Boss health bar: half-length straight bar at bottom center (fixed screen orientation).
+// Logical 128x128: width 62 (x=33..94), height 11 (y=104..114), white border + "boss" label,
+// red fill inside x0+2..x1-2 (58 px) proportional to health.
+#define PIN_BOSS_BAR_W   62
+#define PIN_BOSS_BAR_H   11
+#define PIN_BOSS_BAR_X0  33
+#define PIN_BOSS_BAR_Y0  104
+static void pinHudBossBar() {
+  if (pinMaxBossHealth <= 0) return;
+  const int x0 = PIN_BOSS_BAR_X0, y0 = PIN_BOSS_BAR_Y0;
+  const int x1 = x0 + PIN_BOSS_BAR_W - 1;
+  const int y1 = y0 + PIN_BOSS_BAR_H - 1;
   float frac = (float)pinBossHealth / (float)pinMaxBossHealth;
   if (frac < 0.0f) frac = 0.0f;
   else if (frac > 1.0f) frac = 1.0f;
-  const float borderAng = 1.15f / R;
-  const float lim = R + 4.5f;
-  const float lim2 = lim * lim;
-  for (int iy = 8; iy < 121; iy++) {
-    const float dy = (float)iy - 63.5f;
-    for (int ix = 8; ix < 121; ix++) {
-      const float dx = (float)ix - 63.5f;
-      if (dx * dx + dy * dy > lim2) continue;
-      // 屏幕坐标逆旋转回 HUD 局部坐标
-      const float lx = pinHudRotCos * dx + pinHudRotSin * dy;
-      const float ly = -pinHudRotSin * dx + pinHudRotCos * dy;
-      if (ly <= 0.0f) continue;
-      const float r = sqrtf(lx * lx + ly * ly);
-      const float dr = r - R;
-      if (dr < -4.0f || dr > 4.0f) continue;
-      const float ang = atan2f(lx, ly);
-      if (fabsf(ang) > halfRad) continue;
-      int col;
-      if (fabsf(dr) > 2.5f || fabsf(ang) > halfRad - borderAng) col = 7;
-      else {
-        const float t = (ang + halfRad) / (2.0f * halfRad);
-        col = (t <= frac) ? 8 : 0;
-      }
-      gPinFb[(size_t)iy * PIN_W + ix] = (uint8_t)col;
-    }
-  }
+  const int innerX0 = x0 + 2, innerX1 = x1 - 2;
+  const int innerW = innerX1 - innerX0 + 1;          // 58 px
+  int fw = (int)lroundf(frac * (float)innerW);
+  if (fw < 0) fw = 0; else if (fw > innerW) fw = innerW;
+  if (pinBossHealth > 0 && fw < 1) fw = 1;
+  if (fw > 0) pinRectfill((float)innerX0, (float)(y0 + 2), (float)(innerX0 + fw - 1), (float)(y1 - 2), 8);
+  pinRect((float)x0, (float)y0, (float)x1, (float)y1, 7);
+  pinPrint("boss", (float)(x0 + 3), (float)(y0 + 3), 7);
+  pinHudBossX0 = x0; pinHudBossY0 = y0; pinHudBossX1 = x1; pinHudBossY1 = y1;
+  pinHudBossFill = fw; pinHudBossInnerW = innerW;
 }
 
 static void pinUiDraw() {
+  pinHudBossFill = -1;
   if (pinIsTitleLevel) {
     if (pinToastUntil && (int32_t)(millis() - pinToastUntil) < 0) {
       pinPrintOutline(pinToastText, 64.0f, 98.0f, pinToastCol, 0, PIN_ALIGN_CENTER);
@@ -1781,7 +1790,7 @@ static void pinUiDraw() {
   float arcHalf = 0.0f;
   pinHudTopArc(leftBuf, tt, rightBuf, c, bc, arcHalf);
   pinHudLastArcDeg = arcHalf * (180.0f / PIN_PI_F);
-  if (!pinIsTitleLevel && pinIsBossLevel) pinHudBossArc(arcHalf);
+  if (!pinIsTitleLevel && pinIsBossLevel) pinHudBossBar();
 }
 
 // ---------------------------------------------------------------------------
@@ -2426,6 +2435,9 @@ static void pinImuInit() {
   pinTiltAutoMs = 0; pinTiltAutoHas = false;
   pinToastUntil = 0; pinToastText[0] = 0;
   pinTiltCfgLoad();
+  // Resume the IMU if it was left suspended by a previous game's exit; otherwise reads fail
+  // and entry auto-zero never runs (manual CAL worked only because pinImuReadAvg resumes it).
+  if (!hdAwake) hdResume();
   // Schedule one entry auto-zero after 350 ms (lets IMU/screen settle; session only, not saved to NVS).
   pinEntryAutoCalPending = true;
   pinEntryAutoCalAt = millis() + 350UL;
@@ -2456,6 +2468,8 @@ static void pinImuTick(unsigned long nowMs) {
   if (pinDbgGravEn) {
     ax = pinDbgGravX; ay = pinDbgGravY; az = pinDbgGravZ; gz = 0.0f;
   } else {
+    if (!hdAwake) hdResume();
+    if (!hdAwake) return;
     AccelerometerData a;
     GyroscopeData g;
     if (!hdImu.readAccel(a) || !hdImu.readGyro(g)) return;
@@ -2749,6 +2763,7 @@ static void pinBoot() {
   pinMatScale(1.0f, pinCamMat);
   pinShakeX = pinShakeY = 0.0f; pinShakeMaxRadius = 0.0f; pinShakeTime = 0.0f;
   pinGameSaved = 0.0f; pinTimeSec = 0.0f;
+  pinDebugNoSave = false;   // normal game entry resumes NVS saving
   pinGameTime = 0.0f; pinCurrentLevel = 1; pinNewGamePlus = 0;
   pinIsTitleLevel = true; pinIsBossLevel = false;
   pinBossLevel = 0; pinBossHealth = 0; pinMaxBossHealth = 0;
@@ -3032,12 +3047,9 @@ void pinballGameDebugLevel(int lv) {
                 lv, pinCircleCount, (int)pinIsBossLevel, pinBossHealth, pinMaxBossHealth, pinPickupsTotal);
 }
 void pinballGameResetProgress() {
-  Preferences pr;
-  pr.begin("roundgames", false);
-  pr.putFloat("pin_gt", 0.0f);
-  pr.putInt("pin_lvl", 1);
-  pr.putInt("pin_ngp", 0);
-  pr.end();
+  // Runtime-only reset for debug/validation: keep the player's NVS record intact and
+  // suppress further NVS saves in this session until normal re-entry, WIPE or SAVE.
+  pinDebugNoSave = true;
   pinGameTime = 0.0f; pinCurrentLevel = 1; pinNewGamePlus = 0;
   if (gPinActive && gPinFb && gPinCircles) {
     pinIsTitleLevel = true;
@@ -3051,6 +3063,36 @@ void pinballGameResetProgress() {
     pinCirclesNewTitleLevel();
   }
   Serial.println("PINGAME_RESET");
+  Serial.println("[pin] reset runtime-only (nvs kept)");
+}
+void pinballGameWipeProgress() {
+  Preferences pr;
+  pr.begin("roundgames", false);
+  const size_t w1 = pr.putFloat("pin_gt", 0.0f);
+  const size_t w2 = pr.putInt("pin_lvl", 1);
+  const size_t w3 = pr.putInt("pin_ngp", 0);
+  pr.end();
+  pinballGameResetProgress();
+  pinDebugNoSave = false;   // explicit wipe clears the debug sandbox
+  Serial.printf("[pin] nvs wipe lvl=1 ngp=0 gt=0 ok=%d\n", (int)(w1 > 0 && w2 > 0 && w3 > 0));
+}
+void pinballGameDebugNvsRead() {
+  Preferences pr;
+  pr.begin("roundgames", true);
+  const float gt = pr.getFloat("pin_gt", 0.0f);
+  const int lv = pr.getInt("pin_lvl", 0);
+  const int ngp = pr.getInt("pin_ngp", 0);
+  pr.end();
+  Serial.printf("PINGAMENVS lvl=%d ngp=%d gt=%.2f\n", lv, ngp, gt);
+}
+void pinballGameDebugNvsSave(int lv, int ngp, float gt) {
+  if (lv < 1) lv = 1; else if (lv > PIN_LEVEL_MAX) lv = PIN_LEVEL_MAX;
+  if (ngp < 0) ngp = 0;
+  if (!(gt >= 0.0f)) gt = 0.0f;
+  pinDebugNoSave = false;   // explicit debug save is not blocked by the RESET sandbox
+  pinCurrentLevel = lv; pinNewGamePlus = ngp; pinGameTime = gt; pinNextLevel = lv;
+  const bool ok = pinGameSave();
+  Serial.printf("PINGAME_NVS_SAVE lvl=%d ngp=%d gt=%.2f ok=%d\n", pinCurrentLevel, pinNewGamePlus, pinGameTime, (int)ok);
 }
 void pinballGamePrintState() {
   // 4 行状态一次输出（约 1KB）；默认 TX timeout=0 时 HWCDC 发送环满会丢整行，临时放宽
@@ -3064,7 +3106,7 @@ void pinballGamePrintState() {
   Serial.printf("PINGAMECAM camA=%.4f camVA=%.5f camS=%.3f camX=%.1f camY=%.1f playerX=%.2f playerY=%.2f playerVX=%.2f playerVY=%.2f arrowDis=%.2f\n",
                 pinCamA, pinCamVA, pinCamS, pinCamX, pinCamY,
                 pinPlayer.x, pinPlayer.y, pinPlayer.vx, pinPlayer.vy, pinArrowDisabledT);
-  Serial.printf("PINGAMEIN btn0=%d btn1=%d btnp2=%d btn3=%d drop=%d touch=%d touchMs=%lu tilt=%.1f zero=%.1f rot=%.1f bias=%.1f tiltL=%d tiltR=%d rotL=%d rotR=%d imu=%d awake=%d rawA=(%.2f,%.2f,%.2f) rawGz=%.2f dbgTilt=%d(%.1f) dbgRot=%d(%.1f) dbgDrop=%d rawTilt=%.1f sens=%d gain=%.2f tzOk=%d dbgGrav=%d(%.2f,%.2f,%.2f)\n",
+  Serial.printf("PINGAMEIN btn0=%d btn1=%d btnp2=%d btn3=%d drop=%d touch=%d touchMs=%lu tilt=%.1f zero=%.1f rot=%.1f bias=%.1f tiltL=%d tiltR=%d rotL=%d rotR=%d imu=%d awake=%d rawA=(%.2f,%.2f,%.2f) rawGz=%.2f dbgTilt=%d(%.1f) dbgRot=%d(%.1f) dbgDrop=%d rawTilt=%.1f sens=%d gain=%.2f tzOk=%d dbgGrav=%d(%.2f,%.2f,%.2f) entryCal=%u acPend=%d\n",
                 (int)pinBtn[0], (int)pinBtn[1], (int)pinBtnp2, (int)pinBtn[3], (int)pinFastDropHeld,
                 (int)gPinTDown, (unsigned long)(gPinTDown ? (millis() - gPinTouchDownAt) : 0UL),
                 pinTiltCurDeg, pinTiltZeroAng * (180.0f / PIN_PI_F), pinYawRate, pinYawBias,
@@ -3072,8 +3114,12 @@ void pinballGamePrintState() {
                 (int)pinImuOk, (int)hdAwake, pinImuAx, pinImuAy, pinImuAz, pinImuGz,
                 (int)pinDbgTiltEn, pinDbgTiltDeg, (int)pinDbgRotEn, pinDbgRotDps, (int)pinDbgDrop,
                 pinTiltRawDeg, pinTiltSens, pinTiltSensGain(), (int)pinTiltCalOk,
-                (int)pinDbgGravEn, pinDbgGravX, pinDbgGravY, pinDbgGravZ);
-  Serial.printf("PINHUD rot=%.2f arcDeg=%.2f arcLen=%.1f gravityTilt=%.2f cal=%d gameTime=%.2f\n", pinHudLastRotDeg, pinHudLastArcDeg, 2.0f * PIN_HUD_ARC_R * pinHudLastArcDeg * (PIN_PI_F / 180.0f), pinTiltRawDeg, (int)pinTiltCalOk, pinGameTime);
+                (int)pinDbgGravEn, pinDbgGravX, pinDbgGravY, pinDbgGravZ,
+                (unsigned)pinEntryCalState, (int)pinEntryAutoCalPending);
+  Serial.printf("PINHUD rot=%.2f arcDeg=%.2f arcLen=%.1f gravityTilt=%.2f cal=%d gameTime=%.2f bossBar=%d,%d,%d,%d bossFill=%d/%d\n",
+                pinHudLastRotDeg, pinHudLastArcDeg, 2.0f * PIN_HUD_ARC_R * pinHudLastArcDeg * (PIN_PI_F / 180.0f),
+                pinTiltRawDeg, (int)pinTiltCalOk, pinGameTime,
+                pinHudBossX0, pinHudBossY0, pinHudBossX1, pinHudBossY1, pinHudBossFill, pinHudBossInnerW);
   Serial.printf("PINGAMEPERF frames=%u renderUs=%u pushUs=%u cpu=%.2f time=%.2f parts=%d heap_int=%u psram=%u audio=%d audBlk=%u audPeak=%u audErr=%u audEv=%u music=%d\n",
                 (unsigned)gPinFrameCount, (unsigned)gPinLastRenderUs, (unsigned)gPinLastPushUs,
                 pinCpuEst, pinTimeSec, pinPartsNext,
