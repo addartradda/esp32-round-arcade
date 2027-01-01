@@ -8,8 +8,8 @@
   ],
   "target": "ESP32-S3 360x360 round display (ST77916, CST816, QMI8658, 32MB flash / 8MB PSRAM)",
   "flashOffset": "0x10000",
-  "appBytes": 745872,
-  "sha256": "ff4144b9f33a1ed427bd3aee927fba4767e9e616f7068cf19794566e07818245",
-  "sha1": "DBFF42D4282B8D56AAEFC3AE922779DDAA4947EF",
+  "appBytes": 746448,
+  "sha256": "17a604e28a116b65edebb3f84b683274066549289bb9a644d2cfd51355293780",
+  "sha1": "AFED14B4F48FEB0E379CA8677BA79024BA0EA993",
   "notes": "Address-free app image; flash at 0x10000 only (never 0x0). Boots into the game selection menu; double-click the power key in a game returns to the menu; long-press the power key for 3 seconds on any screen to open the power-off confirmation dialog."
 }

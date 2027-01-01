@@ -3139,14 +3139,18 @@ static void pfDrawJetVoxels(const PfProjection &pr, const PfPalette &pal, int sl
   }
 }
 
-static inline void pfFlamePx(int x, int y, uint16_t c) {
+static inline void pfFlamePx(int x, int y, uint16_t c, int16_t zq) {
   if (x < 0 || x >= PF_W || y < 0 || y >= PF_H) return;
   const float dx = (float)x - PF_CX, dy = (float)y - PF_CY;
   if (dx * dx + dy * dy > PF_SAFE_R * PF_SAFE_R) return;
-  pfFb[y * PF_W + x] = c;
+  const int at = y * PF_W + x;
+  // Depth-test against terrain / aircraft / mountains so exhaust cannot show
+  // through geometry in front of it (same convention as tracers/smoke).
+  if (pfZ[at] < zq) return;
+  pfFb[at] = c;
 }
-// 机体尾焰（屏幕空间双层线，不参与深度测试避免被机体自身遮没；在 pfDrawJets 之前绘制，
-// 机体覆盖与喷口重叠部分，尾焰露出于机尾外侧：外焰橙红 2px + 内核黄白/加力青白 1px，随机抖动长度）。
+// 机体尾焰（屏幕空间双层线，逐像素与场景深度比较：被地形/机体挡住的尾焰不显示，
+// 位于机体后方的部分不会穿透前景；外焰橙红 2px + 内核黄白/加力青白 1px，随机抖动长度）。
 static void pfDrawExhaust(const PfProjection &pr, const PfPalette &pal) {
   (void)pal;
   const uint16_t cOuter = pfRgb565(255, 106, 26);
@@ -3186,7 +3190,7 @@ static void pfDrawExhaust(const PfProjection &pr, const PfPalette &pal) {
       const int nx = (int)floorf(pNoz.x + 0.5f), ny = (int)floorf(pNoz.y + 0.5f);
       const int tx = (int)floorf(pTip.x + 0.5f), ty = (int)floorf(pTip.y + 0.5f);
       const int cx = (int)floorf(pCore.x + 0.5f), cy = (int)floorf(pCore.y + 0.5f);
-      auto line = [&](int x0, int y0, int x1, int y1, uint16_t col, bool thick) {
+      auto line = [&](int x0, int y0, int x1, int y1, float d0, float d1, uint16_t col, bool thick) {
         int ddx = x1 - x0, ddy = y1 - y0;
         if (ddx < 0) ddx = -ddx;
         if (ddy < 0) ddy = -ddy;
@@ -3196,15 +3200,17 @@ static void pfDrawExhaust(const PfProjection &pr, const PfPalette &pal) {
           const float t = (steps > 0) ? (float)i / (float)steps : 1.0f;
           const int x = x0 + (int)floorf((float)(x1 - x0) * t + 0.5f);
           const int y = y0 + (int)floorf((float)(y1 - y0) * t + 0.5f);
-          pfFlamePx(x, y, col);
-          if (thick) pfFlamePx(x + 1, y, col);
+          const int16_t zq = pfZq(d0 + (d1 - d0) * t - 1.0f);
+          pfFlamePx(x, y, col, zq);
+          if (thick) pfFlamePx(x + 1, y, col, zq);
         }
       };
-      line(nx, ny, tx, ty, cOuter, true);
+      line(nx, ny, tx, ty, pNoz.depth, pTip.depth, cOuter, true);
       const bool hot = (ji == 0 && pfF.boost > 0.35f);
-      line(nx, ny, cx, cy, cMid, false);
-      pfFlamePx(nx, ny, hot ? cBoost : cCore);
-      pfFlamePx(nx + 1, ny, hot ? cBoost : cCore);
+      line(nx, ny, cx, cy, pNoz.depth, pCore.depth, cMid, false);
+      const int16_t nzq = pfZq(pNoz.depth - 1.0f);
+      pfFlamePx(nx, ny, hot ? cBoost : cCore, nzq);
+      pfFlamePx(nx + 1, ny, hot ? cBoost : cCore, nzq);
     }
   }
 }
@@ -4278,7 +4284,7 @@ static void pfRenderFrame() {
   pfDrawFoes(pr, pal);
   uint32_t t7 = micros(); pfStFoes = t7 - t6;
   pfDrawJets(pr, pal);
-  pfDrawExhaust(pr, pal);   // 屏幕空间尾焰（无深度剔除）画在机体之上，喷口/机尾呈火焰光晕并向后延伸
+  pfDrawExhaust(pr, pal);   // 屏幕空间尾焰，逐像素做场景深度测试（不会穿出前景地形/机体）
   uint32_t t8 = micros(); pfStJets = t8 - t7;
   pfApplyRoll(pr);
   uint32_t t9 = micros(); pfStRoll = t9 - t8;

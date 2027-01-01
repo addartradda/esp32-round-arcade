@@ -45,7 +45,10 @@ void picobloxDebugPowerTap();
 #define PB_ROLL_FRAMES 12
 #define PB_FALL_FRAMES 36
 #define PB_FRAGILE_FRAMES 6
-#define PB_WIN_FRAMES 90
+#define PB_WIN_FRAMES 120
+#define PB_WIN_PAUSE_FRAMES 6
+#define PB_WIN_SINK_STEP 0.04f
+#define PB_WIN_SINK_MAX 2.5f
 #define PB_ZOOM_NORMAL 1.0f
 #define PB_ZOOM_OUT 0.5f
 #define PB_Z_UNIT 16.0f
@@ -1235,12 +1238,12 @@ void picobloxDebugSwipe(int dx, int dy) {
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
-static void pbRenderBoard() {
+// Closed bridges are drawn sunken by 10 px before the solid tile pass
+// (original eg(): spr 56,0 at tile Y + 10*j when E[cell] is false).
+static void pbRenderClosedBridges() {
   const float z = pbZoom;
   const int dw = pbMaxI(1, (int)floorf(32.0f * z + 0.5f));
   const int dh = pbMaxI(1, (int)floorf(25.0f * z + 0.5f));
-  // Closed bridges are drawn sunken by 10 px before the solid tile pass
-  // (original eg(): spr 56,0 at tile Y + 10*j when E[cell] is false).
   for (int sum = 0; sum <= pbW + pbH - 2; sum++) {
     const int r0 = pbMaxI(0, sum - (pbW - 1));
     const int r1 = pbMinI(pbH - 1, sum);
@@ -1254,34 +1257,122 @@ static void pbRenderBoard() {
                    (int)floorf(sx), (int)floorf(sy + 10.0f * z), dw, dh);
     }
   }
+}
+
+static void pbDrawTileCell(int col, int row) {
+  const int cell = row * pbW + col;
+  const int tile = pbTile[cell];
+  if (tile == 0 || tile == 12) return;
+  if (tile == 2 && !pbSolid[cell]) return;
+  if (tile == 4 && !pbSolid[cell]) return; // already drawn sunken
+  const float z = pbZoom;
+  const int dw = pbMaxI(1, (int)floorf(32.0f * z + 0.5f));
+  const int dh = pbMaxI(1, (int)floorf(25.0f * z + 0.5f));
+  float sx, sy;
+  pbTileOrigin((float)col, (float)row, sx, sy);
+  if (tile == 13) {
+    const int hw = pbMaxI(1, (int)floorf(13.0f * z + 0.5f));
+    const int hh = pbMaxI(1, (int)floorf(7.0f * z + 0.5f));
+    pbDrawSprite(PB_SPR_HOLE, PB_SPR_HOLE_W, PB_SPR_HOLE_H,
+                 (int)floorf(sx + 10.0f * z), (int)floorf(sy + 8.0f * z), hw, hh);
+    return;
+  }
+  const uint8_t *spr = PB_SPR_NORMAL;
+  if (tile == 4) spr = PB_SPR_BRIDGE;
+  else if (tile == 2) spr = PB_SPR_FRAGILE;
+  else if (tile == 10) spr = PB_SPR_SWITCH_SOFT;
+  else if (tile == 11) spr = PB_SPR_SWITCH_HEAVY;
+  else if (tile == 3) spr = PB_SPR_SWITCH_SPLIT;
+  pbDrawSprite(spr, PB_SPR_W, PB_SPR_H, (int)floorf(sx), (int)floorf(sy), dw, dh);
+}
+
+static void pbRenderBoard() {
+  pbRenderClosedBridges();
   // Solid tiles / hole markers in back-to-front diagonal order.
   for (int sum = 0; sum <= pbW + pbH - 2; sum++) {
     const int r0 = pbMaxI(0, sum - (pbW - 1));
     const int r1 = pbMinI(pbH - 1, sum);
-    for (int row = r0; row <= r1; row++) {
-      const int col = sum - row;
-      const int cell = row * pbW + col;
-      const int tile = pbTile[cell];
-      if (tile == 0 || tile == 12) continue;
-      if (tile == 2 && !pbSolid[cell]) continue;
-      if (tile == 4 && !pbSolid[cell]) continue; // already drawn sunken
-      float sx, sy;
-      pbTileOrigin((float)col, (float)row, sx, sy);
-      if (tile == 13) {
-        const int hw = pbMaxI(1, (int)floorf(13.0f * z + 0.5f));
-        const int hh = pbMaxI(1, (int)floorf(7.0f * z + 0.5f));
-        pbDrawSprite(PB_SPR_HOLE, PB_SPR_HOLE_W, PB_SPR_HOLE_H,
-                     (int)floorf(sx + 10.0f * z), (int)floorf(sy + 8.0f * z), hw, hh);
-        continue;
+    for (int row = r0; row <= r1; row++) pbDrawTileCell(sum - row, row);
+  }
+}
+
+static float pbWinDrop() {
+  const uint32_t elapsed = (pbWinTimer < PB_WIN_FRAMES) ? (PB_WIN_FRAMES - pbWinTimer) : 0;
+  if (elapsed <= PB_WIN_PAUSE_FRAMES) return 0.0f;
+  float drop = (float)(elapsed - PB_WIN_PAUSE_FRAMES) * PB_WIN_SINK_STEP;
+  if (drop > PB_WIN_SINK_MAX) drop = PB_WIN_SINK_MAX;
+  return drop;
+}
+
+static float pbFallDrop() {
+  const float p = 1.0f - (float)pbFallTimer / (float)PB_FALL_FRAMES;
+  return p * p * 5.0f;
+}
+
+// Original win render (nB/on): while sinking into the exit slot, block
+// corners below the platform plane (z=0) are clamped onto that plane so the
+// block can never draw through the platform underside; once the top reaches
+// the floor (q.z + halfZ <= ground) it is no longer drawn.
+static void pbDrawWinningBlock() {
+  const float drop = pbWinDrop();
+  const float topZ = 2.0f - drop;             // upright long block: base 0, top 2
+  if (topZ <= 0.0f) return;
+  PbVec3 c[8];
+  pbCurrentFullCorners(c);
+  for (int i = 0; i < 8; i++) {
+    c[i].z -= drop;
+    if (c[i].z < 0.0f) c[i].z = 0.0f;
+  }
+  pbDrawBox(c);
+}
+
+static void pbDrawFallingPiece() {
+  PbVec3 tmp[8];
+  memcpy(tmp, pbFallStart, sizeof(tmp));
+  const float drop = pbFallDrop();
+  for (int i = 0; i < 8; i++) tmp[i].z -= drop;
+  pbDrawBox(tmp);
+}
+
+// Cell whose tile depth is used to insert the block into the painter pass
+// (original _draw: f = (n1 or nN) and H(A,B) or -1; block drawn from on()).
+static void pbBlockDepthCell(int &col, int &row) {
+  if (pbState == PB_WIN) {
+    col = pbAx; row = pbAy;
+  } else if (pbSplit && pbFallPiece >= 1 && pbFallPiece <= 2) {
+    const int idx = (int)(pbFallPiece - 1);
+    col = pbCx[idx]; row = pbCy[idx];
+  } else {
+    col = pbAx; row = pbAy;
+  }
+}
+
+// Primary tiles are painted back-to-front; the falling/winning block is
+// painted at its cell's depth so every platform tile in front of it is
+// painted afterwards and correctly occludes it.
+static void pbRenderBoardDepthSortedWithBlock() {
+  pbRenderClosedBridges();
+  int fcol = 0, frow = 0;
+  pbBlockDepthCell(fcol, frow);
+  const int fsum = fcol + frow;
+  bool blockDrawn = false;
+  for (int sum = 0; sum <= pbW + pbH - 2; sum++) {
+    const int c0 = pbMaxI(0, sum - (pbH - 1));
+    const int c1 = pbMinI(pbW - 1, sum);
+    for (int col = c0; col <= c1; col++) {
+      if (!blockDrawn && (sum > fsum || (sum == fsum && col > fcol))) {
+        if (pbState == PB_WIN) pbDrawWinningBlock(); else pbDrawFallingPiece();
+        blockDrawn = true;
       }
-      const uint8_t *spr = PB_SPR_NORMAL;
-      if (tile == 4) spr = PB_SPR_BRIDGE;
-      else if (tile == 2) spr = PB_SPR_FRAGILE;
-      else if (tile == 10) spr = PB_SPR_SWITCH_SOFT;
-      else if (tile == 11) spr = PB_SPR_SWITCH_HEAVY;
-      else if (tile == 3) spr = PB_SPR_SWITCH_SPLIT;
-      pbDrawSprite(spr, PB_SPR_W, PB_SPR_H, (int)floorf(sx), (int)floorf(sy), dw, dh);
+      pbDrawTileCell(col, sum - col);
+      if (!blockDrawn && sum == fsum && col == fcol) {
+        if (pbState == PB_WIN) pbDrawWinningBlock(); else pbDrawFallingPiece();
+        blockDrawn = true;
+      }
     }
+  }
+  if (!blockDrawn) {
+    if (pbState == PB_WIN) pbDrawWinningBlock(); else pbDrawFallingPiece();
   }
 }
 
@@ -1298,7 +1389,7 @@ static void pbRenderStaticSplitCubes() {
 }
 
 static void pbRenderBlock() {
-  if (pbState == PB_CLEAR) return;
+  if (pbState == PB_CLEAR || pbState == PB_WIN || pbState == PB_FALL) return;
   if (pbRolling) {
     PbVec3 tmp[8], anim[8];
     pbRotateAboutAxis(pbRollStart, pbRollPivot, pbRollAxis,
@@ -1310,29 +1401,6 @@ static void pbRenderBlock() {
       pbDrawBox(oc);
     }
     pbDrawBox(anim);
-    return;
-  }
-  if (pbState == PB_FALL) {
-    if (pbSplit && pbFallPiece >= 1 && pbFallPiece <= 2) {
-      PbVec3 oc[8];
-      pbCubeCorners(1 - (int)(pbFallPiece - 1), oc);
-      pbDrawBox(oc);
-    }
-    PbVec3 tmp[8];
-    memcpy(tmp, pbFallStart, sizeof(tmp));
-    const float p = 1.0f - (float)pbFallTimer / (float)PB_FALL_FRAMES;
-    const float drop = p * p * 5.0f;
-    for (int i = 0; i < 8; i++) tmp[i].z -= drop;
-    pbDrawBox(tmp);
-    return;
-  }
-  if (pbState == PB_WIN) {
-    PbVec3 c[8];
-    pbCurrentFullCorners(c);
-    const float p = 1.0f - (float)pbWinTimer / (float)PB_WIN_FRAMES;
-    const float drop = p * p * 2.5f;
-    for (int i = 0; i < 8; i++) c[i].z -= drop;
-    pbDrawBox(c);
     return;
   }
   if (pbSplit) {
@@ -1383,10 +1451,13 @@ static void pbRenderHud() {
     const char *t = "tap: switch cube";
     pbDrawTextShadow(t, 64 - pbTextWidth(t, 1) / 2, 99, PB_COL_DIM, 1);
   }
-  if (pbState == PB_WIN && pbWinTimer < PB_WIN_FRAMES - 10) {
-    const char *t = "stage clear!";
-    const int x = 64 - pbTextWidth(t, 2) / 2;
-    pbDrawTextShadow(t, x, 42, PB_COL_ACCENT, 2);
+  if (pbState == PB_WIN) {
+    const uint32_t elapsed = (pbWinTimer < PB_WIN_FRAMES) ? (PB_WIN_FRAMES - pbWinTimer) : 0;
+    if (elapsed >= 56) {
+      const char *t = "stage clear!";
+      const int x = 64 - pbTextWidth(t, 2) / 2;
+      pbDrawTextShadow(t, x, 42, PB_COL_ACCENT, 2);
+    }
   }
 }
 
@@ -1398,8 +1469,17 @@ static void pbRender() {
   const int n = PB_LW * PB_LH;
   const uint16_t bg = PB_PAL32_RGB565[17];
   for (int i = 0; i < n; i++) pbFb[i] = bg;
-  pbRenderBoard();
-  pbRenderBlock();
+  if (pbState == PB_WIN || pbState == PB_FALL) {
+    pbRenderBoardDepthSortedWithBlock();
+    if (pbState == PB_FALL && pbSplit && pbFallPiece >= 1 && pbFallPiece <= 2) {
+      PbVec3 oc[8];
+      pbCubeCorners(1 - (int)(pbFallPiece - 1), oc);
+      pbDrawBox(oc);
+    }
+  } else {
+    pbRenderBoard();
+    pbRenderBlock();
+  }
   pbRenderSplitMarkers();
   pbRenderHud();
 }
