@@ -1,17 +1,18 @@
 #pragma once
-// Boot game-selection menu for the combined three-game firmware.
-// Three touch cards launch Birds and Saws, Pinballvania or Pixel Flight.
+// Boot game-selection menu for the combined four-game firmware.
+// Four touch cards launch Birds and Saws, Pinballvania, Pixel Flight or Picoblox.
 #include <Arduino.h>
 #include "RoundUi.h"
 
-#define RM_CARD_X0 54
-#define RM_CARD_X1 306
-#define RM_CARD_R 16
-#define RM_CARD_COUNT 3
+#define RM_CARD_X0 62
+#define RM_CARD_X1 298
+#define RM_CARD_R 14
+#define RM_CARD_COUNT 4
+#define RM_CARD_H 51
 
-static const int16_t RM_CARD_Y0[RM_CARD_COUNT] = {64, 146, 228};
-static const char *const RM_TITLES[RM_CARD_COUNT] = {"BIRDS AND SAWS", "PINBALLVANIA", "PIXEL FLIGHT"};
-static const char *const RM_SUBTITLES[RM_CARD_COUNT] = {"JUMP AND DODGE", "TILT PINBALL", "FLIGHT COMBAT"};
+static const int16_t RM_CARD_Y0[RM_CARD_COUNT] = {54, 113, 172, 231};
+static const char *const RM_TITLES[RM_CARD_COUNT] = {"BIRDS AND SAWS", "PINBALLVANIA", "PIXEL FLIGHT", "PICOBLOX"};
+static const char *const RM_SUBTITLES[RM_CARD_COUNT] = {"JUMP AND DODGE", "TILT PINBALL", "FLIGHT COMBAT", "ROLL THE BLOCK"};
 
 static const uint16_t RM_COL_BG_TOP = ruiRgb(8, 13, 25);
 static const uint16_t RM_COL_BG_BOTTOM = ruiRgb(20, 30, 50);
@@ -27,6 +28,7 @@ static const uint16_t RM_COL_ACCENT[RM_CARD_COUNT] = {
   ruiRgb(242, 184, 75),   // BAS: amber
   ruiRgb(232, 106, 138),  // PINBALL: coral pink
   ruiRgb(86, 200, 240),   // PIXEL FLIGHT: sky blue
+  ruiRgb(172, 138, 255),  // PICOBLOX: violet
 };
 
 static bool gRoundMenuActive = false;
@@ -43,27 +45,27 @@ static bool roundMenuActive() { return gRoundMenuActive; }
 static uint8_t roundMenuHit(int x, int y) {
   if (x < RM_CARD_X0 || x > RM_CARD_X1) return 255;
   for (int i = 0; i < RM_CARD_COUNT; i++) {
-    if (y >= RM_CARD_Y0[i] && y <= RM_CARD_Y0[i] + 69) return (uint8_t)i;
+    if (y >= RM_CARD_Y0[i] && y <= RM_CARD_Y0[i] + RM_CARD_H - 1) return (uint8_t)i;
   }
   return 255;
 }
 
 static void roundMenuPixel(int x, int y, uint16_t *out) {
-  if (y == 52 && x >= 126 && x <= 234) {
+  if (y == 42 && x >= 126 && x <= 234) {
     *out = RM_COL_ACCENT_LINE;
     return;
   }
-  if (ruiTextPixel(x, y, "SELECT GAME", 2, 180, 27)) {
+  if (ruiTextPixel(x, y, "SELECT GAME", 2, 180, 20)) {
     *out = RM_COL_HEADER;
     return;
   }
-  if (ruiTextPixel(x, y, "HOLD POWER: OFF", 1, 180, 318)) {
+  if (ruiTextPixel(x, y, "HOLD POWER: OFF", 1, 180, 319)) {
     *out = RM_COL_FOOTER;
     return;
   }
   for (int i = 0; i < RM_CARD_COUNT; i++) {
     const int y0 = RM_CARD_Y0[i];
-    const int y1 = y0 + 69;
+    const int y1 = y0 + RM_CARD_H - 1;
     if (!ruiInRoundRect(x, y, RM_CARD_X0, y0, RM_CARD_X1, y1, RM_CARD_R)) continue;
     const uint16_t accent = RM_COL_ACCENT[i];
     const bool border = !ruiInRoundRect(x, y, RM_CARD_X0 + 2, y0 + 2, RM_CARD_X1 - 2, y1 - 2, RM_CARD_R - 2);
@@ -71,15 +73,15 @@ static void roundMenuPixel(int x, int y, uint16_t *out) {
       *out = (gRoundMenuPressed == i) ? ruiBlend(accent, ruiRgb(255, 255, 255), 1, 3) : accent;
       return;
     }
-    if (x >= RM_CARD_X0 + 8 && x <= RM_CARD_X0 + 14 && y >= y0 + 12 && y <= y1 - 12) {
+    if (x >= RM_CARD_X0 + 8 && x <= RM_CARD_X0 + 14 && y >= y0 + 9 && y <= y1 - 9) {
       *out = accent;
       return;
     }
-    if (ruiTextPixel(x, y, RM_TITLES[i], 2, 180, y0 + 11)) {
+    if (ruiTextPixel(x, y, RM_TITLES[i], 2, 180, y0 + 7)) {
       *out = RM_COL_TITLE;
       return;
     }
-    if (ruiTextPixel(x, y, RM_SUBTITLES[i], 1, 180, y0 + 42)) {
+    if (ruiTextPixel(x, y, RM_SUBTITLES[i], 1, 180, y0 + 32)) {
       *out = (gRoundMenuPressed == i) ? ruiBlend(accent, ruiRgb(255, 255, 255), 1, 2) : RM_COL_SUBTITLE;
       return;
     }
@@ -128,8 +130,9 @@ static void roundMenuLaunch(uint8_t index) {
   Serial.printf("[menu] launch %s\n", RM_TITLES[index]);
   if (index == 0) basGameStart();
   else if (index == 1) pinballGameStart();
-  else pixelFlightStart();
-  if (!basGameActive() && !pinballGameActive() && !pixelFlightActive()) {
+  else if (index == 2) pixelFlightStart();
+  else picobloxStart();
+  if (!basGameActive() && !pinballGameActive() && !pixelFlightActive() && !picobloxActive()) {
     Serial.println("[menu] launch failed");
     gRoundMenuActive = true;
     gRoundMenuDirty = true;

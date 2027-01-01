@@ -1,7 +1,8 @@
-// Combined firmware for three games on the ESP32-S3 360x360 round display:
-// Birds and Saws, Pinballvania and Pixel Flight. Boots into a game-selection menu.
-// Double-click power key in a game returns to the menu; long-press (3 s) any screen
-// opens a confirmation dialog that powers the display off when confirmed.
+// Combined firmware for four games on the ESP32-S3 360x360 round display:
+// Birds and Saws, Pinballvania, Pixel Flight and Picoblox. Boots into a
+// game-selection menu. Double-click power key in a game returns to the menu;
+// long-press (3 s) any screen opens a confirmation dialog that powers the
+// display off when confirmed.
 #include <Arduino.h>
 #include <Wire.h>
 #include <Preferences.h>
@@ -128,7 +129,7 @@ static void flushSync() {
 }
 
 // ---------------------------------------------------------------------------
-// Shared runtime shims expected by the three game headers
+// Shared runtime shims expected by the four game headers
 // ---------------------------------------------------------------------------
 #define WAIT_READY 0
 #define WAIT_NOLINK 1
@@ -240,16 +241,18 @@ static volatile bool gAudKick = false;
 void beepKickBasAudio() { gAudKick = true; }
 
 // ---------------------------------------------------------------------------
-// All three games share one runtime
+// All four games share one runtime
 // ---------------------------------------------------------------------------
 #include "games/BasGame.h"
 #include "games/PinballGame.h"
 #include "games/PixelFlightGame.h"
+#include "games/PicobloxGame.h"
 
 static void powerConfirmStopAudio() {
   basAudioEngineStop();
   pinAudioEngineStop();
   pfAudioEngineStop();
+  pbAudioEngineStop();
 }
 
 // Boot game-selection menu (included last so it can call game launch APIs).
@@ -266,6 +269,7 @@ static void branchAudioTask(void *arg) {
       if (basGameActive() && basAudioWanted()) basAudioServiceRun();
       else if (pinballGameActive() && pinAudioWanted()) pinAudioServiceRun();
       else if (pixelFlightActive() && pfAudioWanted()) pfAudioServiceRun();
+      else if (picobloxActive() && pbAudioWanted()) pbAudioServiceRun();
     }
     vTaskDelay(pdMS_TO_TICKS(10));
   }
@@ -278,6 +282,7 @@ static const uint16_t *branchPrepareSnapshot() {
   if (basGameActive()) { basGamePrepareSnapshot(); return basGameViewPtr(); }
   if (pinballGameActive()) { pinballGamePrepareSnapshot(); return pinballGameViewPtr(); }
   if (pixelFlightActive()) { pixelFlightPrepareSnapshot(); return pixelFlightViewPtr(); }
+  if (picobloxActive()) { picobloxPrepareSnapshot(); return picobloxViewPtr(); }
   if (roundMenuActive()) return roundMenuPrepareSnapshot();
   return nullptr;
 }
@@ -308,9 +313,9 @@ static void sendScreenshot() {
 // ---------------------------------------------------------------------------
 static void handleCmd(char *line) {
   if (!strcmp(line, "#BRANCH?") || !strcmp(line, "#BRANCH")) {
-    Serial.printf("BRANCH combined=1 menu=%d bas=%d pinball=%d pixelflight=%d pwr=%d heap_int=%u psram=%u\n",
+    Serial.printf("BRANCH combined=1 menu=%d bas=%d pinball=%d pixelflight=%d picoblox=%d pwr=%d heap_int=%u psram=%u\n",
                   (int)roundMenuActive(), (int)basGameActive(), (int)pinballGameActive(), (int)pixelFlightActive(),
-                  (int)powerConfirmActive(),
+                  (int)picobloxActive(), (int)powerConfirmActive(),
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     return;
@@ -322,7 +327,7 @@ static void handleCmd(char *line) {
   if (!strncmp(line, "#MENU,", 6)) {
     const int idx = atoi(line + 6);
     if (idx < 0 || idx >= RM_CARD_COUNT) { Serial.println("MENU bad index"); return; }
-    if (basGameActive() || pinballGameActive() || pixelFlightActive()) { Serial.println("MENU busy"); return; }
+    if (basGameActive() || pinballGameActive() || pixelFlightActive() || picobloxActive()) { Serial.println("MENU busy"); return; }
     roundMenuEnter();
     roundMenuLaunch((uint8_t)idx);
     return;
@@ -421,6 +426,27 @@ static void handleCmd(char *line) {
   if (!strcmp(line, "#PF,IMU,0")) { pixelFlightDebugImuOn(0); return; }
   if (!strcmp(line, "#PF,IMU,1")) { pixelFlightDebugImuOn(1); return; }
   if (!strcmp(line, "#PFPWR")) { pixelFlightDebugPowerTap(); Serial.printf("PFPWR active=%d\n", (int)pixelFlightActive()); return; }
+  if (!strcmp(line, "#PBL") || !strcmp(line, "#PBL?")) { picobloxPrintState(); return; }
+  if (!strcmp(line, "#PBL,1")) { picobloxStart(); Serial.println("PBL_START_REQ"); return; }
+  if (!strcmp(line, "#PBL,0")) { picobloxExit(); Serial.println("PBL_EXIT_REQ"); return; }
+  if (!strncmp(line, "#PBL,STAGE,", 11)) { picobloxDebugStage(atoi(line + 11)); return; }
+  if (!strncmp(line, "#PBL,SWIPE,", 11)) {
+    int sx = 0, sy = 0;
+    if (sscanf(line, "#PBL,SWIPE,%d,%d", &sx, &sy) == 2) picobloxDebugSwipe(sx, sy);
+    else Serial.println("PBL_SWIPE bad args");
+    return;
+  }
+  if (!strncmp(line, "#PBL,TOUCH,", 11)) {
+    int gx = 0, gy = 0, gd = 0;
+    if (sscanf(line, "#PBL,TOUCH,%d,%d,%d", &gx, &gy, &gd) == 3) picobloxDebugTouch(gx, gy, gd);
+    else Serial.println("PBL_TOUCH bad args");
+    return;
+  }
+  if (!strcmp(line, "#PBL,ZOOM")) { picobloxDebugZoom(); return; }
+  if (!strcmp(line, "#PBL,CUBE")) { picobloxDebugToggleCube(); return; }
+  if (!strcmp(line, "#PBL,RESET")) { picobloxDebugReset(); return; }
+  if (!strncmp(line, "#PBL,SFX,", 9)) { picobloxDebugSfx(atoi(line + 9)); return; }
+  if (!strcmp(line, "#PBL,PWR")) { picobloxDebugPowerTap(); Serial.printf("PBLPWR active=%d\n", (int)picobloxActive()); return; }
 }
 
 // ---------------------------------------------------------------------------
@@ -481,16 +507,20 @@ void loop() {
   } else if (pixelFlightActive()) {
     gRoundMenuActive = false;
     pixelFlightLoop();
+  } else if (picobloxActive()) {
+    gRoundMenuActive = false;
+    picobloxLoop();
   }
   if (gMenuReturnRequested) {
     gMenuReturnRequested = false;
     if (basGameActive()) basGameExit();
     if (pinballGameActive()) pinballGameExit();
     if (pixelFlightActive()) pixelFlightExit();
-    if (!basGameActive() && !pinballGameActive() && !pixelFlightActive()) {
+    if (picobloxActive()) picobloxExit();
+    if (!basGameActive() && !pinballGameActive() && !pixelFlightActive() && !picobloxActive()) {
       roundMenuEnter();
     }
-  } else if (!basGameActive() && !pinballGameActive() && !pixelFlightActive() && !roundMenuActive()) {
+  } else if (!basGameActive() && !pinballGameActive() && !pixelFlightActive() && !picobloxActive() && !roundMenuActive()) {
     roundMenuEnter();
   } else if (roundMenuActive()) {
     roundMenuLoop();

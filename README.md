@@ -1,14 +1,15 @@
-# Round Screen Arcade — three mini games for ESP32-S3 360×360
+# Round Screen Arcade — four mini games for ESP32-S3 360×360
 
-面向 **ESP32-S3 + 360×360 圆形屏幕** 的三合一游戏固件/源码。一个固件内含三款游戏，开机进入游戏选择菜单：
+面向 **ESP32-S3 + 360×360 圆形屏幕** 的四合一游戏固件/源码。一个固件内含四款游戏，开机进入游戏选择菜单：
 
 | 游戏 | 类型 | 源码 |
 |---|---|---|
 | **BAS — Birds and Saws** | 跳跃躲避 | `firmware/ESP32Game/games/BasGame.h` |
 | **PINBALL — Pinballvania** | 体感弹球 | `firmware/ESP32Game/games/PinballGame.h` |
 | **PIXEL FLIGHT** | 3D 飞行射击 | `firmware/ESP32Game/games/PixelFlightGame.h` |
+| **PICOBLOX** | 滚块解谜 | `firmware/ESP32Game/games/PicobloxGame.h` |
 
-固件只包含 **最小硬件运行时（显示/触摸/IMU/电源/音频）+ 游戏选择菜单 + 三个游戏**，不包含导航、BLE 等其它功能。
+固件只包含 **最小硬件运行时（显示/触摸/IMU/电源/音频）+ 游戏选择菜单 + 四个游戏**，不包含导航、BLE 等其它功能。
 
 ![游戏选择菜单](screenshots/MENU.png)
 ![电源关闭确认框](screenshots/POWER_CONFIRM.png)
@@ -16,6 +17,7 @@
 ![BAS](screenshots/BAS_2_action.png)
 ![Pinballvania](screenshots/PINBALL_2_level1.png)
 ![Pixel Flight](screenshots/PIXELFLIGHT_1_chase.png)
+![Picoblox](screenshots/PICOBLOX_1_stage1.png)
 
 ## 硬件要求
 
@@ -72,6 +74,16 @@ esptool.exe --chip esp32s3 -p COMx -b 460800 write_flash 0x10000 dist/ROUNDARCAD
 - 6 格血量；无尽巡逻敌机；连续击杀累积连击倍率；每 10 击杀升 1 关（加血、加导弹）；王牌敌机、修复/补弹补给、敌机导弹告警与闪避判定；
 - 实体电源键单击切换视角 `CHASE → COCKPIT → TOP`，双击返回游戏菜单；最高分写入本机 NVS。
 
+### PICOBLOX — 滚块解谜
+
+- 触屏 **45° 斜滑**：左上 = 左，右上 = 上，右下 = 右，左下 = 下；正上 / 正下 / 正左 / 正右滑动也会自动吸附到直觉方向，轻滑即可触发；
+- **双击屏幕** = 在 1× 与 0.5× 缩放之间切换（对应 PICO-8 O 键）；
+- **单击屏幕**（松手后约 0.55 秒确认，避开双击窗口）= 分身后切换当前活动方块（对应 PICO-8 X 键）；分身后屏幕两侧会短暂显示活动方块标记，底部显示提示；
+- 翻转滚块到达出口，**只有整块直立停在出口格上才能过关**；共 33 关，包含脆弱砖块、软/重机关、可开合桥梁、分身与合体机关；掉出平台或踩碎脆弱砖块会掉落并重新开始本关；
+- 当前关卡进度自动保存在本机 NVS，下次进入继续；通过全部 33 关后显示通关画面，点屏从第 1 关重新开始；
+- 128×128 内部渲染按原版 PICO-8 等距投影和调色板 3× 输出，带原版 5512.5 Hz 采样音效（移动、机关、桥梁、分身、合体、过关、失败）；
+- 双击实体电源键返回游戏菜单。
+
 ### 电源确认（所有界面通用）
 
 - 长按实体电源键达到 3 秒即弹出确认框，游戏/菜单在弹窗期间暂停并忽略游戏触摸；
@@ -92,17 +104,17 @@ esptool.exe --chip esp32s3 -p COMx -b 460800 write_flash 0x10000 dist/ROUNDARCAD
 ```text
 firmware/
   ESP32Game/
-    ESP32Game.ino          # 最小硬件运行时 + 游戏选择菜单 + 三个游戏入口
+    ESP32Game.ino          # 最小硬件运行时 + 游戏选择菜单 + 四个游戏入口
     include/
-      GameMenu.h          # 开机游戏选择菜单
+      GameMenu.h          # 开机游戏选择菜单（四张卡片）
       PowerConfirm.h      # 长按电源键确认关机和显示层叠加
       RoundUi.h           # 共用字体/颜色/圆角矩形 UI 工具
       BoardRoundPanel.h   # 圆屏面板、背光、电池自锁与电源键
       RoundPanelInit.h    # ST77916 初始化表
       pin_config.h        # 引脚定义
       PortScale.h         # 466 逻辑画布 ↔ 360 物理屏幕映射
-    games/                # 三个游戏实现
-    resources/            # 精灵、字体、音频资源
+    games/                # 四个游戏实现
+    resources/            # 精灵、字体、关卡与音频采样资源
   build_game_branch.py    # 一键编译合并固件并生成 dist/ + manifest
 ```
 
@@ -128,6 +140,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashSize=32M,PartitionScheme=app
 - BAS：`BAS_1_title.png`、`BAS_2_action.png`、`BAS_3_gameover.png`
 - PINBALL：`PINBALL_1_title.png`、`PINBALL_2_level1.png`、`PINBALL_3_boss_lvl5.png`
 - PIXEL FLIGHT：`PIXELFLIGHT_1_chase.png`、`PIXELFLIGHT_2_green_lock.png`、`PIXELFLIGHT_3_cockpit.png`
+- PICOBLOX：`PICOBLOX_1_stage1.png`、`PICOBLOX_2_split.png`、`PICOBLOX_3_zoomout.png`
 
 ## 授权与致谢
 

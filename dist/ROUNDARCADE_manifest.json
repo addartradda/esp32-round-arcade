@@ -3,12 +3,13 @@
   "games": [
     "Birds and Saws",
     "Pinballvania",
-    "Pixel Flight"
+    "Pixel Flight",
+    "Picoblox"
   ],
   "target": "ESP32-S3 360x360 round display (ST77916, CST816, QMI8658, 32MB flash / 8MB PSRAM)",
   "flashOffset": "0x10000",
-  "appBytes": 694912,
-  "sha256": "865e142d7c0a06f83e6905443d92cbd6e7de411fa757fae4d65893156d37a77c",
-  "sha1": "7A950ED9CF01ACA63F65FB6C6748AC34C8E93C1F",
+  "appBytes": 745872,
+  "sha256": "ff4144b9f33a1ed427bd3aee927fba4767e9e616f7068cf19794566e07818245",
+  "sha1": "DBFF42D4282B8D56AAEFC3AE922779DDAA4947EF",
   "notes": "Address-free app image; flash at 0x10000 only (never 0x0). Boots into the game selection menu; double-click the power key in a game returns to the menu; long-press the power key for 3 seconds on any screen to open the power-off confirmation dialog."
 }

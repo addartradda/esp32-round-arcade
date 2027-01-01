@@ -2,8 +2,8 @@
 """Build the combined round-display arcade firmware image.
 
 Compiles ESP32Game.ino (minimal runtime + game selection menu + Birds and Saws,
-Pinballvania and Pixel Flight) into one address-free app image and packages it
-into dist/ with a manifest.
+Pinballvania, Pixel Flight and Picoblox) into one address-free app image and
+packages it into dist/ with a manifest.
 
 Usage:
   python build_game_branch.py --cli arduino-cli
@@ -23,7 +23,7 @@ SKETCH = ROOT / 'ESP32Game'
 OUT = REPO / 'dist'
 LABEL = 'ROUNDARCADE'
 TITLE = 'Round Screen Arcade'
-GAMES = ['Birds and Saws', 'Pinballvania', 'Pixel Flight']
+GAMES = ['Birds and Saws', 'Pinballvania', 'Pixel Flight', 'Picoblox']
 FQBN = ('esp32:esp32:esp32s3:FlashSize=32M,'
         'PartitionScheme=app13M_data7M_32MB,PSRAM=opi,CDCOnBoot=cdc')
 SLOT_SAFE_BYTES = 3040870
