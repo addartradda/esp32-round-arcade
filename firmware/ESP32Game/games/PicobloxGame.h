@@ -42,8 +42,14 @@ void picobloxDebugPowerTap();
 #define PB_MAX_GROUPS 24
 
 #define PB_FRAME_US 16667U
-#define PB_ROLL_FRAMES 12
-#define PB_FALL_FRAMES 36
+#define PB_ROLL_STEPS 13
+#define PB_ROLL_STEP 0.075f
+#define PB_TIP_STEP 0.05f
+#define PB_FALL_ACCEL_STEP 0.08f
+#define PB_FALL_SPEED_STEP 0.05f
+#define PB_FALL_GRAVITY 0.12f
+#define PB_FALL_END_NL 35
+#define PB_LOSE_HOLD_FRAMES 20
 #define PB_FRAGILE_FRAMES 6
 #define PB_WIN_FRAMES 120
 #define PB_WIN_PAUSE_FRAMES 6
@@ -59,6 +65,8 @@ void picobloxDebugPowerTap();
 
 enum PbOrient : uint8_t { PB_UP = 0, PB_X = 1, PB_Y = 2 };
 enum PbState : uint8_t { PB_PLAY = 0, PB_FALL = 1, PB_WIN = 2, PB_CLEAR = 3 };
+enum PbSupport : uint8_t { PB_SUP_NORMAL = 0, PB_SUP_PARTIAL = 1, PB_SUP_VOID = 2 };
+enum PbFallMode : uint8_t { PB_FALL_STRAIGHT = 0, PB_FALL_TUMBLE = 1 };
 
 struct PbVec3 { float x, y, z; };
 
@@ -86,15 +94,19 @@ static uint32_t pbMoves = 0;
 
 static uint8_t pbState = PB_PLAY;
 static uint32_t pbWinTimer = 0;
-static uint32_t pbFallTimer = 0;
 static uint8_t pbFragileTimer = 0, pbFragileCell = 255;
 static uint32_t pbHintTimer = 0;
 
 static float pbZoom = PB_ZOOM_NORMAL, pbZoomTarget = PB_ZOOM_NORMAL;
 static float pbCamX = 0.0f, pbCamY = 0.0f;
 
+// Pending move + original-style animation phases:
+//   roll (first 90 deg around leading bottom edge, F += 0.075 / frame)
+//   tip  (partial support only: second 90 deg around target centre-bottom,
+//         F += 0.05*(1+nl*0.08) / frame)
+//   fall (J: q.z -= 0.12*(1+nl*0.08), tumbling continues when not straight)
 static bool pbRolling = false;
-static uint8_t pbRollFrame = 0;
+static uint32_t pbRollFrame = 0;
 static PbVec3 pbRollStart[8];
 static float pbRollPivot[3] = {0, 0, 0};
 static int pbRollAxis = 1;         // 0 = world X, 1 = world Y
@@ -106,8 +118,31 @@ static uint8_t pbNextOrient = PB_UP;
 static int pbNextAx = 0, pbNextAy = 0;
 static int pbNextCx[2] = {0, 0}, pbNextCy[2] = {0, 0};
 static uint8_t pbNextActive = 0;
+static uint8_t pbNextSupport = PB_SUP_NORMAL;
+static int pbNextPartialAxis = 1;
+static float pbNextPartialSign = 1.0f;
 
-static PbVec3 pbFallStart[8];
+// Static bbox / direction data for original eE() occluder-tile predicate.
+static int pbAnimQx = 0, pbAnimQy = 0, pbAnimN2x = 0, pbAnimN2y = 0;
+static int pbAnimOJ = 0, pbAnimOK = 0;
+static bool pbAnimNG = false, pbAnimOG = false;
+
+static bool pbTipping = false;
+static float pbTipF = 0.05f, pbTipAngle = 0.0f;
+static uint32_t pbTipNl = 0;
+static int pbTipAxis = 1;
+static float pbTipSign = 1.0f;
+static float pbTipPivot[3] = {0, 0, 0};
+
+static PbVec3 pbFallBase[8];
+static float pbFallPivot[3] = {0, 0, 0};
+static int pbFallAxis = 0;
+static float pbFallSign = 1.0f;
+static float pbFallNM = 0.0f, pbFallDrop = 0.0f;
+static uint32_t pbFallNl = 0;
+static uint8_t pbFallMode = PB_FALL_STRAIGHT;
+static bool pbFallDone = false;
+static uint32_t pbFallHold = 0;
 static uint8_t pbFallPiece = 0;
 
 static uint32_t pbFrameCount = 0, pbLastRenderUs = 0, pbLastPushUs = 0;
@@ -510,12 +545,20 @@ static void pbLoadStage(uint8_t stage) {
   pbMoves = 0;
   pbState = PB_PLAY;
   pbWinTimer = 0;
-  pbFallTimer = 0;
   pbFragileTimer = 0;
   pbFragileCell = 255;
   pbHintTimer = 0;
   pbRolling = false;
   pbRollFrame = 0;
+  pbTipping = false;
+  pbTipF = 0.05f; pbTipAngle = 0.0f; pbTipNl = 0;
+  pbFallMode = PB_FALL_STRAIGHT;
+  pbFallDone = false; pbFallHold = 0;
+  pbFallNM = 0.0f; pbFallDrop = 0.0f; pbFallNl = 0; pbFallPiece = 0;
+  pbNextSupport = PB_SUP_NORMAL;
+  pbNextPartialAxis = 1; pbNextPartialSign = 1.0f;
+  pbAnimQx = pbAnimQy = pbAnimN2x = pbAnimN2y = 0;
+  pbAnimOJ = pbAnimOK = 0; pbAnimNG = false; pbAnimOG = false;
   pbCamX = (float)pbAx; pbCamY = (float)pbAy;
   pbNextFrameUs = micros();
   pbResetTouchState();
@@ -746,19 +789,40 @@ static bool pbAllOccupiedSupported() {
   return pbSolidAt(pbAx, pbAy) && pbSolidAt(pbAx, pbAy + 1);
 }
 
+// Straight drop (original oW: N=true -> no rotation, q.z -= .12*(1+nl*.08)).
+// Used when a fragile tile vanishes or a bridge disappears under a cube.
 static void pbStartFall() {
-  if (pbState == PB_FALL) return;
+  if (pbState == PB_FALL || pbFallDone) return;
+  pbRolling = false;
+  pbTipping = false;
+  pbFallMode = PB_FALL_STRAIGHT;
+  pbFallNM = 0.0f;
+  pbFallDrop = 0.0f;
+  pbFallNl = 0;
+  pbFallDone = false;
+  pbFallHold = 0;
+  pbFallAxis = 0;
+  pbFallSign = 0.0f;
+  pbFallPivot[0] = pbFallPivot[1] = pbFallPivot[2] = 0.0f;
   if (pbSplit) {
     pbFallPiece = (uint8_t)(pbActiveCube + 1);
-    pbCubeCorners(pbActiveCube, pbFallStart);
+    pbCubeCorners(pbActiveCube, pbFallBase);
   } else {
     pbFallPiece = 0;
-    pbCurrentFullCorners(pbFallStart);
+    pbCurrentFullCorners(pbFallBase);
   }
   pbState = PB_FALL;
-  pbFallTimer = PB_FALL_FRAMES;
+}
+
+static void pbZeroFallMotion() {
   pbRolling = false;
-  pbPlaySfx(PB_SND_LOSE);
+  pbTipping = false;
+  pbFallMode = PB_FALL_TUMBLE;
+  pbFallNM = 1.0f;       // starts at 90 degrees after first roll / tip
+  pbFallDrop = 0.0f;
+  pbFallNl = 0;
+  pbFallDone = false;
+  pbFallHold = 0;
 }
 
 static uint32_t pbHollowSeed = 1;
@@ -843,7 +907,7 @@ static void pbDoSplit(int cell) {
 }
 
 static void pbToggleCube() {
-  if (!gPbActive || !pbSplit || pbRolling || pbState != PB_PLAY) return;
+  if (!gPbActive || !pbSplit || pbRolling || pbTipping || pbState != PB_PLAY) return;
   pbActiveCube ^= 1;
   pbHintTimer = PB_HINT_FRAMES;
 }
@@ -963,9 +1027,59 @@ static void pbApplyPendingMove() {
   pbAfterLand();
 }
 
-// Compute the next pose for a direction. Off-grid/unsupported destinations are
-// allowed here: the block rolls over the edge and falls on landing (original
-// Bloxorz rule). Only split-cube moves into the other cube are ignored.
+// Original roll interpolation: input frame is F=.075 but no=G (drawn static);
+// each following update adds .075 and sets no=nf(S,F*.25*O); completion at
+// 13 updates. pbRollFrame counts updates after the input frame.
+static float pbRollAngleFrac() {
+  if (pbRollFrame == 0) return 0.0f;
+  float f = PB_ROLL_STEP * (float)(pbRollFrame + 1);
+  return f > 1.0f ? 1.0f : f;
+}
+
+// First 90-degree roll finished (original es() F>=1 branch).
+static void pbFinishRoll() {
+  pbRolling = false;
+  if (pbNextSupport == PB_SUP_NORMAL) {
+    pbApplyPendingMove();
+    return;
+  }
+  if (pbNextSupport == PB_SUP_VOID) {
+    // Void move: original leaves orientation/anchor/centre untouched; J starts
+    // at the 90-degree roll pose around the original leading edge pivot.
+    memcpy(pbFallBase, pbRollStart, sizeof(pbFallBase));
+    pbFallPivot[0] = pbRollPivot[0]; pbFallPivot[1] = pbRollPivot[1]; pbFallPivot[2] = pbRollPivot[2];
+    pbFallAxis = pbRollAxis;
+    pbFallSign = pbRollSign;
+    pbFallPiece = pbRollPiece;
+    pbZeroFallMotion();
+    pbState = PB_FALL;
+    return;
+  }
+  // Partial support: original moves logical pose to the target anchor and then
+  // enters the second 90-degree tip (nm) around the target pose bottom-centre.
+  pbSplit = pbNextSplit;
+  pbOrient = pbNextOrient;
+  pbAx = pbNextAx; pbAy = pbNextAy;
+  pbCx[0] = pbNextCx[0]; pbCy[0] = pbNextCy[0];
+  pbCx[1] = pbNextCx[1]; pbCy[1] = pbNextCy[1];
+  pbActiveCube = pbNextActive;
+  PbVec3 center, half;
+  if (pbSplit) pbPiecePose(true, PB_UP, 0, 0, pbCx[pbActiveCube], pbCy[pbActiveCube], center, half);
+  else pbPiecePose(false, pbOrient, pbAx, pbAy, 0, 0, center, half);
+  pbTipPivot[0] = center.x;
+  pbTipPivot[1] = center.y;
+  pbTipPivot[2] = center.z - half.z;   // ground plane under target centre
+  pbTipAxis = pbNextPartialAxis;
+  pbTipSign = pbNextPartialSign;
+  pbTipF = PB_TIP_STEP;
+  pbTipAngle = 0.0f;
+  pbTipNl = 0;
+  pbTipping = true;
+}
+
+// Compute the next pose for a direction and classify its support like the
+// original e6/e3 (normal / partial / void). Off-grid destinations classify as
+// void/partial and are animated as a real edge fall rather than a slide.
 static bool pbComputeMove(int dx, int dy) {
   if (dx == 0 && dy == 0) return false;
   if (pbSplit) {
@@ -981,6 +1095,11 @@ static bool pbComputeMove(int dx, int dy) {
     pbNextCx[1] = pbCx[1]; pbNextCy[1] = pbCy[1];
     pbNextCx[idx] = nx; pbNextCy[idx] = ny;
     pbNextActive = pbActiveCube;
+    pbNextSupport = pbSolidAt(nx, ny) ? PB_SUP_NORMAL : PB_SUP_VOID;
+    pbNextPartialAxis = 1; pbNextPartialSign = 1.0f;
+    pbAnimQx = pbAnimN2x = nx; pbAnimQy = pbAnimN2y = ny;
+    pbAnimNG = false; pbAnimOG = false;
+    pbAnimOJ = nx; pbAnimOK = ny;
     return true;
   }
   pbNextSplit = false;
@@ -1009,11 +1128,44 @@ static bool pbComputeMove(int dx, int dy) {
     else if (dx > 0) { nx = pbAx + 1; }
   }
   pbNextOrient = no; pbNextAx = nx; pbNextAy = ny;
+
+  const bool nG = (no != PB_UP);
+  int n2x = nx, n2y = ny;
+  if (nG) {
+    if (no == PB_X) n2x = nx + 1;
+    else n2y = ny + 1;
+  }
+  const bool supQ = pbSolidAt(nx, ny);
+  const bool sup2 = nG ? pbSolidAt(n2x, n2y) : supQ;
+  uint8_t cls;
+  if (!nG) cls = supQ ? PB_SUP_NORMAL : PB_SUP_VOID;
+  else if (supQ && sup2) cls = PB_SUP_NORMAL;
+  else if (supQ || sup2) cls = PB_SUP_PARTIAL;
+  else cls = PB_SUP_VOID;
+  pbNextSupport = cls;
+  pbAnimQx = nx; pbAnimQy = ny;
+  pbAnimN2x = n2x; pbAnimN2y = n2y;
+  pbAnimNG = nG;
+  pbAnimOG = false;
+  pbAnimOJ = nx; pbAnimOK = ny;
+  pbNextPartialAxis = 1; pbNextPartialSign = 1.0f;
+  if (cls == PB_SUP_PARTIAL) {
+    const int o = supQ ? 1 : -1;
+    const int vx = (n2x - nx) * o;
+    const int vy = (n2y - ny) * o;
+    // Original oE(vx,vy): world-Y rotation (axis 2 => our index 1) when vx!=0,
+    // world-X rotation (axis 1 => our index 0) otherwise.
+    if (vx != 0) { pbNextPartialAxis = 1; pbNextPartialSign = vx > 0 ? 1.0f : -1.0f; }
+    else { pbNextPartialAxis = 0; pbNextPartialSign = vy > 0 ? -1.0f : 1.0f; }
+    pbAnimOG = (vx < 0 || vy < 0);
+    pbAnimOJ = supQ ? n2x : nx;
+    pbAnimOK = supQ ? n2y : ny;
+  }
   return true;
 }
 
 static void pbDoMove(int dx, int dy) {
-  if (!gPbActive || pbRolling || pbState != PB_PLAY || pbFragileTimer > 0) return;
+  if (!gPbActive || pbRolling || pbTipping || pbState != PB_PLAY || pbFragileTimer > 0) return;
   if (dx == 0 && dy == 0) return;
   if (!pbComputeMove(dx, dy)) return;
   pbMoves++;
@@ -1027,19 +1179,13 @@ static void pbDoMove(int dx, int dy) {
   if (pbSplit) pbCubeCorners(pbActiveCube, pbRollStart);
   else pbCurrentFullCorners(pbRollStart);
 
-  if (dx != 0) {
-    pbRollAxis = 1;
-    pbRollPivot[0] = center.x + (dx > 0 ? half.x : -half.x);
-    pbRollPivot[1] = center.y;
-    pbRollPivot[2] = 0.0f;
-    pbRollSign = (dx > 0) ? 1.0f : -1.0f;
-  } else {
-    pbRollAxis = 0;
-    pbRollPivot[0] = center.x;
-    pbRollPivot[1] = center.y + (dy > 0 ? half.y : -half.y);
-    pbRollPivot[2] = 0.0f;
-    pbRollSign = (dy > 0) ? -1.0f : 1.0f;
-  }
+  // Original e6: halfAlong = (dx!=0 ? hx : hy); n0 = (dx*halfAlong, dy*halfAlong, -hz).
+  const float halfAlong = dx != 0 ? half.x : half.y;
+  pbRollPivot[0] = center.x + (float)dx * halfAlong;
+  pbRollPivot[1] = center.y + (float)dy * halfAlong;
+  pbRollPivot[2] = center.z - half.z;   // ground plane
+  pbRollAxis = dx != 0 ? 1 : 0;
+  pbRollSign = dx != 0 ? (dx > 0 ? 1.0f : -1.0f) : (dy > 0 ? -1.0f : 1.0f);
   pbState = PB_PLAY;
 }
 
@@ -1048,7 +1194,32 @@ static void pbStep() {
   if (pbHintTimer > 0) pbHintTimer--;
 
   if (pbRolling) {
-    if (++pbRollFrame >= PB_ROLL_FRAMES) pbApplyPendingMove();
+    pbRollFrame++;
+    if (pbRollFrame >= PB_ROLL_STEPS) pbFinishRoll();
+    return;
+  }
+  if (pbTipping) {
+    // Original nm phase: F += .05*(1+nl*.08), nl += 1.
+    const float step = PB_TIP_STEP * (1.0f + (float)pbTipNl * PB_FALL_ACCEL_STEP);
+    pbTipNl++;
+    pbTipF += step;
+    if (pbTipF >= 0.999f) {
+      pbTipF = 1.0f;
+      pbTipAngle = 1.0f;
+      pbTipping = false;
+      // Target pose becomes the base pose for the tumbling J fall around the
+      // tip pivot (bottom-centre of target) with initial angle 90 degrees.
+      pbCurrentFullCorners(pbFallBase);
+      pbFallPivot[0] = pbTipPivot[0]; pbFallPivot[1] = pbTipPivot[1]; pbFallPivot[2] = pbTipPivot[2];
+      pbFallAxis = pbTipAxis;
+      pbFallSign = pbTipSign;
+      pbFallPiece = 0;
+      pbZeroFallMotion();
+      pbFallNl = pbTipNl;
+      pbState = PB_FALL;
+    } else {
+      pbTipAngle = pbTipF;
+    }
     return;
   }
   if (pbFragileTimer > 0) {
@@ -1059,8 +1230,21 @@ static void pbStep() {
     return;
   }
   if (pbState == PB_FALL) {
-    if (pbFallTimer > 0) pbFallTimer--;
-    if (pbFallTimer == 0) pbLoadStage(pbStageNum);
+    if (pbFallDone) {
+      if (pbFallHold > 0) pbFallHold--;
+      if (pbFallHold == 0) pbLoadStage(pbStageNum);
+      return;
+    }
+    // Original J branch: o=1+nl*.08; nM+=.05*o; q.z-=.12*o; nl+=1.
+    const float o = 1.0f + (float)pbFallNl * PB_FALL_ACCEL_STEP;
+    pbFallNM += PB_FALL_SPEED_STEP * o;
+    pbFallDrop += PB_FALL_GRAVITY * o;
+    pbFallNl++;
+    if (pbFallNl >= PB_FALL_END_NL) {
+      pbPlaySfx(PB_SND_LOSE);
+      pbFallDone = true;
+      pbFallHold = PB_LOSE_HOLD_FRAMES;
+    }
     return;
   }
   if (pbState == PB_WIN) {
@@ -1304,34 +1488,140 @@ static float pbWinDrop() {
   return drop;
 }
 
-static float pbFallDrop() {
-  const float p = 1.0f - (float)pbFallTimer / (float)PB_FALL_FRAMES;
-  return p * p * 5.0f;
+// ---- original shadow (nz/i[]/u): lit faces projected to ground with nY=(-.5,.5,.7071),
+// then existing raw palette pixels are remapped 9->8,5->1,2->7,6->4,15->1,14->1.
+static inline uint16_t pbShadowColor(uint16_t c) {
+  if (c == PB_PAL32_RGB565[28]) return PB_PAL32_RGB565[1];   // raw 9 -> 8
+  if (c == PB_PAL32_RGB565[6]) return PB_PAL32_RGB565[5];    // raw 5 -> 1
+  if (c == PB_PAL32_RGB565[3]) return PB_PAL32_RGB565[19];   // raw 2 -> 7
+  if (c == PB_PAL32_RGB565[7]) return PB_PAL32_RGB565[13];   // raw 6 -> 4
+  if (c == PB_PAL32_RGB565[15] || c == PB_PAL32_RGB565[31]) return PB_PAL32_RGB565[5]; // raw 15/14 -> 1
+  return c;
+}
+
+static void pbFillShadowQuad(float px[4], float py[4]) {
+  float minX = px[0], maxX = px[0], minY = py[0], maxY = py[0];
+  for (int i = 1; i < 4; i++) {
+    if (px[i] < minX) minX = px[i];
+    if (px[i] > maxX) maxX = px[i];
+    if (py[i] < minY) minY = py[i];
+    if (py[i] > maxY) maxY = py[i];
+  }
+  int x0 = (int)floorf(minX); int x1 = (int)ceilf(maxX);
+  int y0 = (int)floorf(minY); int y1 = (int)ceilf(maxY);
+  x0 = pbMaxI(x0, 0); y0 = pbMaxI(y0, 0);
+  x1 = pbMinI(x1, PB_LW - 1); y1 = pbMinI(y1, PB_LH - 1);
+  if (x0 > x1 || y0 > y1) return;
+  float area = 0.0f;
+  for (int i = 0; i < 4; i++) {
+    const int j = (i + 1) & 3;
+    area += px[i] * py[j] - px[j] * py[i];
+  }
+  if (fabsf(area) < 0.01f) return;
+  const float sign = area > 0.0f ? 1.0f : -1.0f;
+  for (int y = y0; y <= y1; y++) {
+    const float fy = (float)y + 0.5f;
+    for (int x = x0; x <= x1; x++) {
+      const float fx = (float)x + 0.5f;
+      bool inside = true;
+      for (int i = 0; i < 4; i++) {
+        const int j = (i + 1) & 3;
+        const float cross = (px[j] - px[i]) * (fy - py[i]) - (py[j] - py[i]) * (fx - px[i]);
+        if (cross * sign < -0.02f) { inside = false; break; }
+      }
+      if (inside) {
+        uint16_t &p = pbFb[y * PB_LW + x];
+        p = pbShadowColor(p);
+      }
+    }
+  }
+}
+
+static void pbDrawShadow(const PbVec3 corners[8]) {
+  static const uint8_t faces[6][4] = {
+    {0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4},
+    {2, 3, 7, 6}, {0, 4, 7, 3}, {1, 2, 6, 5},
+  };
+  const float lx = -0.5f, ly = 0.5f, lz = 0.70710678f;
+  for (int fi = 0; fi < 6; fi++) {
+    const uint8_t *f = faces[fi];
+    const PbVec3 &a = corners[f[0]];
+    const PbVec3 &b = corners[f[1]];
+    const PbVec3 &c = corners[f[2]];
+    const float ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+    const float vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+    const float nx = uy * vz - uz * vy;
+    const float ny = uz * vx - ux * vz;
+    const float nz = ux * vy - uy * vx;
+    const float nl = sqrtf(nx * nx + ny * ny + nz * nz);
+    if (nl < 1e-6f) continue;
+    if ((nx * lx + ny * ly + nz * lz) / nl <= 0.0f) continue; // face lit toward nY
+    float px[4], py[4];
+    for (int k = 0; k < 4; k++) {
+      const PbVec3 &p = corners[f[k]];
+      const float e = p.z > 0.0f ? (p.z / lz) : 0.0f;
+      pbProject(p.x + 0.5f * e, p.y - 0.5f * e, 0.0f, px[k], py[k]);
+    }
+    pbFillShadowQuad(px, py);
+  }
+}
+
+static float pbFallCenterZ() {
+  float z = 0.0f;
+  for (int i = 0; i < 8; i++) z += pbFallBase[i].z;
+  return z * 0.125f - pbFallDrop;
 }
 
 // Original win render (nB/on): while sinking into the exit slot, block
 // corners below the platform plane (z=0) are clamped onto that plane so the
 // block can never draw through the platform underside; once the top reaches
 // the floor (q.z + halfZ <= ground) it is no longer drawn.
-static void pbDrawWinningBlock() {
+static bool pbWinningCorners(PbVec3 c[8]) {
   const float drop = pbWinDrop();
   const float topZ = 2.0f - drop;             // upright long block: base 0, top 2
-  if (topZ <= 0.0f) return;
-  PbVec3 c[8];
+  if (topZ <= 0.0f) return false;
   pbCurrentFullCorners(c);
   for (int i = 0; i < 8; i++) {
     c[i].z -= drop;
     if (c[i].z < 0.0f) c[i].z = 0.0f;
   }
+  return true;
+}
+
+static void pbDrawWinningBlock() {
+  PbVec3 c[8];
+  if (!pbWinningCorners(c)) return;
   pbDrawBox(c);
 }
 
-static void pbDrawFallingPiece() {
-  PbVec3 tmp[8];
-  memcpy(tmp, pbFallStart, sizeof(tmp));
-  const float drop = pbFallDrop();
-  for (int i = 0; i < 8; i++) tmp[i].z -= drop;
-  pbDrawBox(tmp);
+static void pbComputeRollCorners(PbVec3 out[8]) {
+  const float ang = pbRollSign * PB_HALF_PI * pbRollAngleFrac();
+  pbRotateAboutAxis(pbRollStart, pbRollPivot, pbRollAxis, ang, out);
+}
+
+static void pbComputeTipCorners(PbVec3 out[8]) {
+  PbVec3 base[8];
+  pbCurrentFullCorners(base);
+  const float ang = pbTipSign * PB_HALF_PI * pbTipAngle;
+  pbRotateAboutAxis(base, pbTipPivot, pbTipAxis, ang, out);
+}
+
+static void pbComputeFallCorners(PbVec3 out[8]) {
+  if (pbFallMode == PB_FALL_TUMBLE) {
+    const float ang = pbFallSign * PB_HALF_PI * pbFallNM;
+    PbVec3 rot[8];
+    pbRotateAboutAxis(pbFallBase, pbFallPivot, pbFallAxis, ang, rot);
+    memcpy(out, rot, sizeof(rot));
+  } else {
+    memcpy(out, pbFallBase, sizeof(pbFallBase));
+  }
+  for (int i = 0; i < 8; i++) out[i].z -= pbFallDrop;
+}
+
+static void pbDrawFallingInserted() {
+  PbVec3 c[8];
+  pbComputeFallCorners(c);
+  pbDrawBox(c);
 }
 
 // Cell whose tile depth is used to insert the block into the painter pass
@@ -1347,9 +1637,9 @@ static void pbBlockDepthCell(int &col, int &row) {
   }
 }
 
-// Primary tiles are painted back-to-front; the falling/winning block is
-// painted at its cell's depth so every platform tile in front of it is
-// painted afterwards and correctly occludes it.
+// Primary tiles are painted back-to-front; the winning / straight-falling
+// block is painted at its cell's depth so every platform tile in front of it
+// is painted afterwards and correctly occludes it.
 static void pbRenderBoardDepthSortedWithBlock() {
   pbRenderClosedBridges();
   int fcol = 0, frow = 0;
@@ -1361,60 +1651,162 @@ static void pbRenderBoardDepthSortedWithBlock() {
     const int c1 = pbMinI(pbW - 1, sum);
     for (int col = c0; col <= c1; col++) {
       if (!blockDrawn && (sum > fsum || (sum == fsum && col > fcol))) {
-        if (pbState == PB_WIN) pbDrawWinningBlock(); else pbDrawFallingPiece();
+        if (pbState == PB_WIN) pbDrawWinningBlock(); else pbDrawFallingInserted();
         blockDrawn = true;
       }
       pbDrawTileCell(col, sum - col);
       if (!blockDrawn && sum == fsum && col == fcol) {
-        if (pbState == PB_WIN) pbDrawWinningBlock(); else pbDrawFallingPiece();
+        if (pbState == PB_WIN) pbDrawWinningBlock(); else pbDrawFallingInserted();
         blockDrawn = true;
       }
     }
   }
   if (!blockDrawn) {
-    if (pbState == PB_WIN) pbDrawWinningBlock(); else pbDrawFallingPiece();
+    if (pbState == PB_WIN) pbDrawWinningBlock(); else pbDrawFallingInserted();
   }
 }
 
-static void pbRenderStaticSplitCubes() {
-  PbVec3 c0[8], c1[8];
-  pbCubeCorners(0, c0);
-  pbCubeCorners(1, c1);
-  const float d0 = (float)pbCx[0] + (float)pbCy[0];
-  const float d1 = (float)pbCx[1] + (float)pbCy[1];
-  if (d0 < d1) { pbDrawBox(c0); pbDrawBox(c1); }
-  else if (d1 < d0) { pbDrawBox(c1); pbDrawBox(c0); }
-  else if (pbActiveCube == 0) { pbDrawBox(c1); pbDrawBox(c0); }
-  else { pbDrawBox(c0); pbDrawBox(c1); }
+// Original eE() occluder-tile predicate for tumbling/tipping falls: tiles it
+// returns true for are deferred until after the block is drawn so platform
+// foreground tiles cover the block passing behind/below them.
+static bool pbTileIsOccluder(int col, int row) {
+  if (!(pbTipping || (pbState == PB_FALL && pbFallMode == PB_FALL_TUMBLE))) return false;
+  int axis; float sign; float F; bool isJ;
+  if (pbTipping) {
+    axis = pbTipAxis; sign = pbTipSign; F = pbTipF; isJ = false;
+  } else {
+    axis = pbFallAxis; sign = pbFallSign; F = 0.0f; isJ = true;
+  }
+  int e = pbMinI(pbAnimQx, pbAnimN2x);
+  int l = pbMinI(pbAnimQy, pbAnimN2y);
+  int d = pbMaxI(pbAnimQx, pbAnimN2x);
+  int a = pbMaxI(pbAnimQy, pbAnimN2y);
+  if (pbAnimOG && (isJ || F > 0.5f)) {
+    e = d = pbAnimOJ;
+    l = a = pbAnimOK;
+  }
+  const float fdir = (axis == 1) ? sign : 0.0f;       // original f = S==2 and O or 0
+  const float tdir = (axis == 0) ? -sign : 0.0f;      // original t = S==1 and -O or 0
+  if (col >= e && row >= l) return col > d || row > a;
+  return (fdir < 0.0f && col == e - 1 && row > a) ||
+         (tdir < 0.0f && row == l - 1 && col > d);
 }
 
-static void pbRenderBlock() {
-  if (pbState == PB_CLEAR || pbState == PB_WIN || pbState == PB_FALL) return;
+static void pbRenderPlayBlocks() {
   if (pbRolling) {
-    PbVec3 tmp[8], anim[8];
-    pbRotateAboutAxis(pbRollStart, pbRollPivot, pbRollAxis,
-                      pbRollSign * PB_HALF_PI * (float)pbRollFrame / (float)PB_ROLL_FRAMES, tmp);
-    memcpy(anim, tmp, sizeof(anim));
+    PbVec3 anim[8];
+    pbComputeRollCorners(anim);
     if (pbSplit) {
+      const int act = pbActiveCube, oth = 1 - act;
       PbVec3 oc[8];
-      pbCubeCorners(1 - pbActiveCube, oc);
-      pbDrawBox(oc);
+      pbCubeCorners(oth, oc);
+      pbDrawShadow(oc);
+      pbDrawShadow(anim);
+      const bool actBehind = (pbCx[act] + pbCy[act]) <= (pbCx[oth] + pbCy[oth]);
+      if (actBehind) { pbDrawBox(anim); pbDrawBox(oc); }
+      else { pbDrawBox(oc); pbDrawBox(anim); }
+    } else {
+      pbDrawShadow(anim);
+      pbDrawBox(anim);
     }
-    pbDrawBox(anim);
     return;
   }
   if (pbSplit) {
-    pbRenderStaticSplitCubes();
+    PbVec3 c0[8], c1[8];
+    pbCubeCorners(0, c0);
+    pbCubeCorners(1, c1);
+    pbDrawShadow(c0);
+    pbDrawShadow(c1);
+    const int act = pbActiveCube, oth = 1 - act;
+    const bool actBehind = (pbCx[act] + pbCy[act]) <= (pbCx[oth] + pbCy[oth]);
+    if (act == 0) {
+      if (actBehind) { pbDrawBox(c0); pbDrawBox(c1); } else { pbDrawBox(c1); pbDrawBox(c0); }
+    } else {
+      if (actBehind) { pbDrawBox(c1); pbDrawBox(c0); } else { pbDrawBox(c0); pbDrawBox(c1); }
+    }
+    return;
+  }
+  PbVec3 c[8];
+  pbCurrentFullCorners(c);
+  pbDrawShadow(c);
+  pbDrawBox(c);
+}
+
+// Tipping (nm) and tumbling fall (J with nN=false): non-deferred tiles first,
+// then shadow + animated block(s), then the original eE() occluder tiles.
+static void pbRenderAnimatedOccluded() {
+  static uint8_t defCol[PB_MAX_CELLS], defRow[PB_MAX_CELLS];
+  int ndef = 0;
+  pbRenderClosedBridges();
+  for (int sum = 0; sum <= pbW + pbH - 2; sum++) {
+    const int r0 = pbMaxI(0, sum - (pbW - 1));
+    const int r1 = pbMinI(pbH - 1, sum);
+    for (int row = r0; row <= r1; row++) {
+      const int col = sum - row;
+      if (ndef < PB_MAX_CELLS && pbTileIsOccluder(col, row)) {
+        defCol[ndef] = (uint8_t)col;
+        defRow[ndef] = (uint8_t)row;
+        ndef++;
+      } else {
+        pbDrawTileCell(col, row);
+      }
+    }
+  }
+  if (pbTipping) {
+    PbVec3 anim[8];
+    pbComputeTipCorners(anim);
+    pbDrawShadow(anim);
+    pbDrawBox(anim);
   } else {
-    PbVec3 c[8];
-    pbCurrentFullCorners(c);
-    pbDrawBox(c);
+    PbVec3 anim[8];
+    pbComputeFallCorners(anim);
+    const float cz = pbFallCenterZ();
+    if (pbSplit && pbFallPiece >= 1 && pbFallPiece <= 2) {
+      const int fi = (int)(pbFallPiece - 1);
+      const int oi = 1 - fi;
+      PbVec3 oc[8];
+      pbCubeCorners(oi, oc);
+      pbDrawShadow(oc);
+      if (cz > 0.0f) pbDrawShadow(anim);
+      const bool activeBehind = (pbCx[fi] + pbCy[fi]) <= (pbCx[oi] + pbCy[oi]);
+      if (activeBehind) { pbDrawBox(anim); pbDrawBox(oc); }
+      else { pbDrawBox(oc); pbDrawBox(anim); }
+    } else {
+      if (cz > 0.0f) pbDrawShadow(anim);
+      pbDrawBox(anim);
+    }
+  }
+  for (int i = 0; i < ndef; i++) pbDrawTileCell((int)defCol[i], (int)defRow[i]);
+  // Original eG(): when split occluders exist, inactive cube is redrawn last.
+  if (!pbTipping && pbSplit && pbFallPiece >= 1 && pbFallPiece <= 2) {
+    PbVec3 oc[8];
+    pbCubeCorners(1 - (int)(pbFallPiece - 1), oc);
+    pbDrawBox(oc);
+  }
+}
+
+// Win / straight-fall depth-inserted path: block painted at its cell's depth
+// inside the tile pass, then original nz() shadow applied over the frame.
+static void pbRenderDepthInsertedState() {
+  pbRenderBoardDepthSortedWithBlock();
+  PbVec3 anim[8];
+  if (pbState == PB_WIN) {
+    if (pbWinningCorners(anim)) pbDrawShadow(anim);
+    return;
+  }
+  pbComputeFallCorners(anim);
+  if (pbFallCenterZ() > 0.0f) pbDrawShadow(anim);
+  if (pbSplit && pbFallPiece >= 1 && pbFallPiece <= 2) {
+    PbVec3 oc[8];
+    pbCubeCorners(1 - (int)(pbFallPiece - 1), oc);
+    pbDrawShadow(oc);
+    pbDrawBox(oc);
   }
 }
 
 // Original eD(): side markers flanking the active split cube after a switch.
 static void pbRenderSplitMarkers() {
-  if (!pbSplit || pbState != PB_PLAY || pbHintTimer == 0) return;
+  if (!pbSplit || pbState != PB_PLAY || pbTipping || pbHintTimer == 0) return;
   const float z = pbZoom;
   float mx, my;
   pbProject((float)pbCx[pbActiveCube], (float)pbCy[pbActiveCube], 0.5f, mx, my);
@@ -1447,7 +1839,7 @@ static void pbRenderHud() {
   snprintf(buf, sizeof(buf), "moves: %06lu", (unsigned long)pbMoves);
   pbDrawTextShadow(buf, 64 - pbTextWidth(buf, 1) / 2, 109, PB_COL_HUD, 1);
 
-  if (pbSplit && pbState == PB_PLAY) {
+  if (pbSplit && pbState == PB_PLAY && !pbTipping) {
     const char *t = "tap: switch cube";
     pbDrawTextShadow(t, 64 - pbTextWidth(t, 1) / 2, 99, PB_COL_DIM, 1);
   }
@@ -1469,16 +1861,13 @@ static void pbRender() {
   const int n = PB_LW * PB_LH;
   const uint16_t bg = PB_PAL32_RGB565[17];
   for (int i = 0; i < n; i++) pbFb[i] = bg;
-  if (pbState == PB_WIN || pbState == PB_FALL) {
-    pbRenderBoardDepthSortedWithBlock();
-    if (pbState == PB_FALL && pbSplit && pbFallPiece >= 1 && pbFallPiece <= 2) {
-      PbVec3 oc[8];
-      pbCubeCorners(1 - (int)(pbFallPiece - 1), oc);
-      pbDrawBox(oc);
-    }
+  if (pbState == PB_WIN || (pbState == PB_FALL && pbFallMode == PB_FALL_STRAIGHT)) {
+    pbRenderDepthInsertedState();
+  } else if (pbTipping || (pbState == PB_FALL && pbFallMode == PB_FALL_TUMBLE)) {
+    pbRenderAnimatedOccluded();
   } else {
     pbRenderBoard();
-    pbRenderBlock();
+    pbRenderPlayBlocks();
   }
   pbRenderSplitMarkers();
   pbRenderHud();
@@ -1689,13 +2078,15 @@ void picobloxLoop() {
 // Debug / simulation API
 // ---------------------------------------------------------------------------
 void picobloxPrintState() {
-  Serial.printf("PBL active=%d stage=%u %ux%u state=%u split=%d orient=%u ax=%d ay=%d cube0=(%d,%d) cube1=(%d,%d) active=%u moves=%lu zoom=%.2f solid=%d roll=%d fall=%lu win=%lu frames=%lu heap_int=%u psram=%u aud=%d,%d,%lu,%lu\n",
+  Serial.printf("PBL active=%d stage=%u %ux%u state=%u split=%d orient=%u ax=%d ay=%d cube0=(%d,%d) cube1=(%d,%d) active=%u moves=%lu zoom=%.2f solid=%d roll=%d fall=%lu win=%lu frames=%lu tip=%d,%.2f fmode=%u fdrop=%.2f fnm=%.2f fnl=%lu sup=%u heap_int=%u psram=%u aud=%d,%d,%lu,%lu\n",
                 (int)gPbActive, (unsigned)pbStageNum, (unsigned)pbW, (unsigned)pbH,
                 (unsigned)pbState, (int)pbSplit, (unsigned)pbOrient, pbAx, pbAy,
                 pbCx[0], pbCy[0], pbCx[1], pbCy[1], (unsigned)pbActiveCube,
                 (unsigned long)pbMoves, (double)pbZoom, (int)pbAllOccupiedSupported(),
-                (int)pbRolling, (unsigned long)pbFallTimer, (unsigned long)pbWinTimer,
+                (int)pbRolling, (unsigned long)pbFallNl, (unsigned long)pbWinTimer,
                 (unsigned long)pbFrameCount,
+                (int)pbTipping, (double)pbTipF, (unsigned)pbFallMode, (double)pbFallDrop,
+                (double)pbFallNM, (unsigned long)pbFallNl, (unsigned)pbNextSupport,
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                 (int)sPbAudWanted, (int)sPbAudRunning,
